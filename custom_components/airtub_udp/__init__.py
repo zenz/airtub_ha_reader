@@ -89,7 +89,15 @@ async def udp_listener(
     while True:
         try:
             data, addr = await loop.sock_recvfrom(SOCK, 1024)
-            if data:
+        except asyncio.CancelledError:
+            raise
+        except OSError as e:
+            _LOGGER.error("Socket error: %s", e)
+            await asyncio.sleep(1)  # Wait a bit before retrying in case of error
+            continue
+
+        if data:
+            try:
                 dataid, datalen, realdata, crc1, crc2 = unpack_data(data, secret)
                 if crc1 == crc2 and device in realdata.decode("ascii", errors="ignore"):
                     data_content = realdata.decode("ascii", errors="ignore").replace(
@@ -106,12 +114,14 @@ async def udp_listener(
 
                     # 合并而不是替换：某一帧缺少字段时保留默认值/上一帧的值，
                     # 否则基于 data 创建的实体会随着帧内容变化而消失。
+                    hass.data[DOMAIN]["data_received"] = True
                     hass.data[DOMAIN].setdefault("data", {}).update(data_dict)
                     if "crt" in data_dict:
                         hass.bus.async_fire(EVENT_NEW_DATA)
-        except socket.error as e:
-            _LOGGER.error("Socket error: %s", e)
-            await asyncio.sleep(1)  # Wait a bit before retrying in case of error
+            except Exception:
+                # 单个坏包不能让监听循环退出，否则之后再也收不到数据，
+                # 实体在重启后就不会被创建。
+                _LOGGER.exception("AIRTUB: failed to process UDP frame")
         await asyncio.sleep(0)  # Yield control to the event loop
 
 
@@ -151,20 +161,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.warning("AIRTUB: Error decoding JSON: %s", e)
             hass.states.async_set(f"{DOMAIN}.status", "error")
 
-    async def handle_data_received_event(event):
-        """Handle the event when data is received."""
-        try:
-            await hass.config_entries.async_forward_entry_setups(entry, ["sensor", "climate"])
-        except Exception as e:
-            _LOGGER.error("Error setting up platforms: %s", e)
-        hass.states.async_set(f"{DOMAIN}.status", "ready")
-
     try:
         hass.data.setdefault(DOMAIN, {})
         hass.data[DOMAIN].update({
             "device": device,
             "mode": mode,
             "ip": None,
+            "data_received": False,
+            "event_unsubs": [],
             "data": dict(DEFAULT_DATA),
         })
 
@@ -177,8 +181,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             DOMAIN, SERVICE_RECEIVE_JSON, handle_json_service, schema=SERVICE_RECEIVE_JSON_SCHEMA
         )
 
-        # Register the event listener
-        hass.bus.async_listen_once(EVENT_NEW_DATA, handle_data_received_event)
+        # 立即建立实体，而不是等第一帧数据到达。
+        # 延迟到收到数据后才 forward，等于把“实体是否存在”绑在 UDP 数据上：
+        # 组播收不到或监听任务异常时，重启后所有实体都会消失。
+        await hass.config_entries.async_forward_entry_setups(entry, ["sensor", "climate"])
 
     except Exception as e:
         _LOGGER.error("Error during setup: %s", e)
@@ -189,14 +195,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass, entry):
     """Unload Airtub UDP config entry."""
+    global SOCK
 
-    udp_listen_task = hass.data[DOMAIN].get("udp_listen_task")
+    domain_data = hass.data.get(DOMAIN, {})
+
+    udp_listen_task = domain_data.get("udp_listen_task")
     if udp_listen_task is not None:
         udp_listen_task.cancel()  # 取消任务
         try:
             await udp_listen_task  # 确保任务完全取消
         except asyncio.CancelledError:
             _LOGGER.info("UDP listener task has been cancelled.")
+        except Exception:
+            _LOGGER.exception("UDP listener task failed")
+
+    if SOCK is not None:
+        SOCK.close()
+        SOCK = None
+
+    # 平台注册的事件监听器要一并取消，否则重新加载后旧监听器仍会触发。
+    for unsub in domain_data.get("event_unsubs", []):
+        unsub()
+    domain_data["event_unsubs"] = []
 
     hass.services.async_remove(DOMAIN, SERVICE_RECEIVE_JSON)
 

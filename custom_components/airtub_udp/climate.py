@@ -32,7 +32,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         for device in devices:
             device.async_schedule_update_ha_state(True)
 
-    hass.bus.async_listen(EVENT_NEW_DATA, handle_new_data_event)
+    unsub = hass.bus.async_listen(EVENT_NEW_DATA, handle_new_data_event)
+    hass.data.setdefault(DOMAIN, {}).setdefault("event_unsubs", []).append(unsub)
 
 
 class AirtubClimateDevice(ClimateEntity):
@@ -220,8 +221,11 @@ class AirtubClimateDevice(ClimateEntity):
         if not self.hass:
             return
 
-        data = self._hass.data.get(DOMAIN, {}).get("data", {})
-        if not data:
+        domain_data = self._hass.data.get(DOMAIN, {})
+        data = domain_data.get("data", {})
+        if not data or not domain_data.get("data_received"):
+            # 还没有收到设备真实数据时不要下发任何指令，
+            # 否则会用默认值覆盖设备当前的工作模式。
             return
 
         current_heating_mode = data.get("atm", self._mode)
