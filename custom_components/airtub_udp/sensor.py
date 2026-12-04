@@ -63,7 +63,8 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             entity.handle_event(event)
         entities.extend(new_entities)
 
-    hass.bus.async_listen(EVENT_NEW_DATA, handle_data_changed_event)
+    unsub = hass.bus.async_listen(EVENT_NEW_DATA, handle_data_changed_event)
+    hass.data.setdefault(DOMAIN, {}).setdefault("event_unsubs", []).append(unsub)
 
 
 class UDPMulticastSensor(SensorEntity):
